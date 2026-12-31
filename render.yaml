@@ -1,0 +1,70 @@
+databases:
+  - name: darkkevin-db
+    plan: free
+    databaseName: darkkevin
+    user: darkkevin
+
+services:
+  # Service web principal (Flask + Gunicorn)
+  - type: web
+    name: darkkevin-web
+    env: python
+    plan: free
+    buildCommand: "pip install -r requirements.txt && python migrations_init.py"
+    startCommand: "gunicorn server:app --bind 0.0.0.0:$PORT --workers 2 --timeout 120"
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: darkkevin-db
+          property: connectionString
+      - key: SECRET_KEY
+        generateValue: true
+      - key: XAI_API_KEY
+        sync: false
+      - key: XAI_MODEL
+        value: grok-4-latest
+      - key: XAI_API_BASE
+        value: https://api.x.ai/v1
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_ADMIN_ID
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REDIRECT_URI
+        sync: false
+      - key: MASTER_ACCESS_CODE
+        value: DARK_VIP
+      - key: AI_DAILY_REQUEST_LIMIT
+        value: "200"
+      - key: AI_MINUTE_REQUEST_LIMIT
+        value: "8"
+
+  # Worker séparé pour le bot Telegram administrateur
+  - type: worker
+    name: darkkevin-telegram-bot
+    env: python
+    plan: free
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "python telegram_runner.py"
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: darkkevin-db
+          property: connectionString
+      - key: SECRET_KEY
+        generateValue: true
+      - key: XAI_API_KEY
+        sync: false
+      - key: XAI_MODEL
+        value: grok-4-latest
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_ADMIN_ID
+        sync: false
+      - key: AI_DAILY_REQUEST_LIMIT
+        value: "200"
+      - key: AI_MINUTE_REQUEST_LIMIT
+        value: "8"
