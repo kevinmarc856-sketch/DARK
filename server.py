@@ -1,0 +1,926 @@
+"""
+DARK KEVIN — serveur : site de chat, comptes clients, recherche web, code, images et dictée.
+Les variables d'environnement sont expliquées dans .env.example.
+"""
+
+
+import os
+import re
+import sys
+import json
+import time
+import shutil
+import socket
+import asyncio
+import ipaddress
+import logging
+import tempfile
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import parse_qs, quote, urlparse
+
+import httpx
+from bs4 import BeautifulSoup
+from fastapi import FastAPI, Request, Response, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel
+
+import comptes
+from prompts import PROMPT_CONTINUER, PROMPT_IMAGE, PROMPT_RESUME, REGLES_IMAGES, SYSTEM_PROMPT
+
+logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("bot")
+
+# ==================== CONFIGURATION ====================
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+CLOUDFLARE_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+IMAGES_ACTIVES = bool(CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN and GROQ_API_KEY)
+IMAGES_PAR_JOUR = {"gratuit": 3, "pro": 15, "premium": 30, "admin": 100}
+MAX_AUDIO = 15_000_000       # octets, environ 10 minutes de voix
+MODEL_RAPIDE = os.environ.get("MODEL_RAPIDE", "nvidia/nemotron-3.5-super-vl:free").strip()
+MODEL_PRIMARY = os.environ.get("MODEL_PRIMARY", "particle-ai/particle-1:free").strip()
+MODEL_FALLBACK = os.environ.get("MODEL_FALLBACK", "z-ai/glm-5.3:free").strip()
+MODEL_DERNIER_RECOURS = "openrouter/free"  # OpenRouter choisit lui-même un modèle gratuit disponible
+# Modèles chez Groq (préfixe « groq: »), utilisés seulement si GROQ_API_KEY est définie
+GROQ_TEXTE = ("groq:openai/gpt-oss-120b", "groq:openai/gpt-oss-20b")
+GROQ_PHOTO = "groq:qwen/qwen3.8-27b"
+GROQ_MAX_PHOTOS = 3
+GROQ_TOKENS_MINUTE = 7600    # la limite gratuite est de 8000 tokens par minute, question comprise
+# Modèles gratuits d'OpenRouter capables de lire une photo
+MODELES_PHOTO = ("nvidia/nemotron-3.5-super-vl:free", "google/gemma-4-26b-a4b-it:free",
+                 "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free")
+
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_AUDIO_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+CLOUDFLARE_URL = "https://api.cloudflare.com/client/v4/accounts/{compte}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+
+MAX_IMAGES_PER_MESSAGE = 5
+MAX_TOURS_OUTILS = 6         # nombre maximum d'allers-retours avec les outils
+MAX_TOURS_PRO = 10           # pour Dark Pro Max
+MAX_CONTINUATIONS = 4        # si une réponse est coupée par le modèle, on la fait continuer
+SILENCE_MAX = 60             # secondes sans rien recevoir au milieu d'une réponse
+ATTENTE_RAPIDE = 7           # secondes pour commencer à répondre, sinon on change de modèle
+ATTENTE_CODE = 15
+ATTENTE_PHOTO = 20           # lire une image prend plus de temps
+PAUSE_PANNE = 600            # un modèle en panne est mis de côté pendant 10 minutes
+COMPRESSION_SEUIL = 160_000  # taille (en caractères) à partir de laquelle on compresse
+COMPRESSION_GARDE = 50_000   # taille des messages récents gardés mot pour mot
+
+en_panne: dict[str, float] = {}  # modèle -> heure jusqu'à laquelle on l'évite
+_client: httpx.AsyncClient | None = None
+
+
+# ==================== OUTILS RÉELS (le bot les exécute vraiment) ====================
+HTTP_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+MAX_PAGE_OCTETS = 3_000_000
+
+
+def _outil(nom: str, description: str, proprietes: dict) -> dict:
+    return {"type": "function", "function": {
+        "name": nom,
+        "description": description,
+        "parameters": {"type": "object", "properties": proprietes, "required": list(proprietes)},
+    }}
+
+
+TOOLS_SCHEMA = [
+    _outil("web_search", "Cherche sur le web et renvoie les meilleurs résultats (titre, lien, extrait).",
+           {"query": {"type": "string", "description": "La requête de recherche"}}),
+    _outil("fetch_url", "Lit le contenu texte d'une page web précise.",
+           {"url": {"type": "string", "description": "L'URL complète à lire (https://...)"}}),
+    _outil("verify_code", "Vérifie la syntaxe d'un fichier de code, sans l'exécuter.",
+           {"language": {"type": "string", "enum": ["python", "javascript", "json", "bash"]},
+            "filename": {"type": "string", "description": "Nom du fichier, ex. index.js"},
+            "code": {"type": "string", "description": "Le contenu complet du fichier"}}),
+]
+
+
+OUTIL_IMAGE = _outil("create_image", "Crée une image à partir d'une description et l'affiche au client.",
+                     {"prompt": {"type": "string", "description": "Description détaillée de l'image, EN ANGLAIS : sujet, style, lumière, couleurs, cadrage"}})
+
+
+def lien_reel(href: str) -> str:
+    """DuckDuckGo cache la vraie adresse dans le paramètre « uddg »."""
+    if href.startswith("//"):
+        href = "https:" + href
+    cible = parse_qs(urlparse(href).query).get("uddg")
+    return cible[0] if cible else href
+
+
+async def tool_web_search(query: str) -> tuple[str, str]:
+    resultats = []
+    async with httpx.AsyncClient(timeout=12, headers={"User-Agent": HTTP_UA}, follow_redirects=True) as client:
+        try:
+            res = await client.post("https://html.duckduckgo.com/html/", data={"q": query})
+            for r in BeautifulSoup(res.text, "html.parser").select(".result:not(.result--ad)")[:6]:
+                titre, extrait = r.select_one("a.result__a"), r.select_one(".result__snippet")
+                if titre:
+                    resultats.append((titre.get_text(strip=True), lien_reel(titre.get("href", "")),
+                                      extrait.get_text(" ", strip=True) if extrait else ""))
+        except httpx.HTTPError as e:
+            log.warning("DuckDuckGo indisponible : %s", type(e).__name__)
+        source = "web"
+        if not resultats:  # DuckDuckGo bloque parfois les serveurs : on se rabat sur Wikipédia
+            source = "Wikipédia"
+            res = await client.get("https://fr.wikipedia.org/w/api.php", params={
+                "action": "query", "list": "search", "srsearch": query, "srlimit": 5, "format": "json"})
+            res.raise_for_status()
+            for r in res.json().get("query", {}).get("search", []):
+                resultats.append((r["title"], "https://fr.wikipedia.org/wiki/" + quote(r["title"].replace(" ", "_")),
+                                  BeautifulSoup(r["snippet"], "html.parser").get_text()))
+    if not resultats:
+        return "Aucun résultat trouvé.", "Aucun résultat"
+    texte = "\n".join(f"- {t}\n  {u}\n  {x}" for t, u, x in resultats)
+    if source == "Wikipédia":
+        texte = "(La recherche web générale n'a rien renvoyé ; résultats de Wikipédia seulement.)\n" + texte
+    return texte, f"{len(resultats)} résultats ({source})"
+
+
+async def verifier_adresse_publique(requete: httpx.Request) -> None:
+    """Refuse les adresses internes (localhost, réseau privé), y compris après une redirection."""
+    infos = await asyncio.to_thread(socket.getaddrinfo, requete.url.host, None)
+    for info in infos:
+        if not ipaddress.ip_address(info[4][0]).is_global:
+            raise ValueError("adresse interne non autorisée")
+
+
+async def tool_fetch_url(url: str) -> tuple[str, str]:
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    corps = b""
+    async with httpx.AsyncClient(
+        timeout=15,
+        headers={"User-Agent": HTTP_UA},
+        follow_redirects=True,
+        event_hooks={"request": [verifier_adresse_publique]},
+    ) as client:
+        async with client.stream("GET", url) as res:
+            res.raise_for_status()
+            type_contenu = res.headers.get("content-type", "")
+            if not any(t in type_contenu for t in ("text", "json", "xml", "javascript")):
+                raise ValueError(f"contenu non lisible ({type_contenu or 'type inconnu'})")
+            async for bout in res.aiter_bytes():
+                corps += bout
+                if len(corps) > MAX_PAGE_OCTETS:
+                    break
+            encodage = res.encoding or "utf-8"
+    brut = corps.decode(encodage, errors="replace")
+    if "html" not in type_contenu:
+        return brut[:12000], f"{min(len(brut), 12000)} caractères lus"
+    soup = BeautifulSoup(brut, "html.parser")
+    titre = soup.title.get_text(strip=True) if soup.title else urlparse(url).netloc
+    for tag in soup(["script", "style", "nav", "footer", "noscript", "svg"]):
+        tag.decompose()
+    lignes = (" ".join(x.split()) for x in soup.get_text("\n").splitlines())
+    texte = "\n".join(x for x in lignes if x)
+    return f"Titre : {titre}\n\n{texte[:12000]}", titre[:80]
+
+
+def commande_verification(langage: str, code: str) -> tuple[list[str], str] | None:
+    """Commande qui contrôle la syntaxe SANS exécuter le code, et extension du fichier."""
+    if langage == "python":
+        return [sys.executable, "-I", "-c", "import ast,sys; ast.parse(open(sys.argv[1], encoding='utf-8').read())"], ".py"
+    if langage == "json":
+        return [sys.executable, "-I", "-c", "import json,sys; json.load(open(sys.argv[1], encoding='utf-8'))"], ".json"
+    if langage == "javascript" and shutil.which("node"):
+        module = re.search(r"^\s*(import\s[^(]|export\s)", code, re.M)
+        return [shutil.which("node"), "--check"], ".mjs" if module else ".cjs"
+    if langage == "bash" and shutil.which("bash"):
+        return [shutil.which("bash"), "-n"], ".sh"
+    return None
+
+
+async def tool_verify_code(langage: str, code: str) -> tuple[str, str]:
+    trouve = commande_verification(langage, code)
+    if not trouve:
+        return f"Vérification impossible pour {langage} sur ce serveur. Ne dis pas que le code est vérifié.", "Non disponible"
+    commande, extension = trouve
+    with tempfile.TemporaryDirectory() as dossier:
+        chemin = os.path.join(dossier, "code" + extension)
+        with open(chemin, "w", encoding="utf-8") as f:
+            f.write(code)
+        # Environnement vide : les clés du serveur ne sont jamais transmises
+        proc = await asyncio.create_subprocess_exec(
+            *commande, chemin, cwd=dossier, env={"PATH": os.environ.get("PATH", "")},
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        try:
+            _, erreurs = await asyncio.wait_for(proc.communicate(), 15)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return "Vérification trop longue, abandonnée.", "Abandonnée"
+    if proc.returncode == 0:
+        return "Syntaxe valide.", "Syntaxe valide"
+    return "Erreur de syntaxe :\n" + erreurs.decode(errors="replace").replace(dossier, "")[-1500:], "Erreur de syntaxe trouvée"
+
+
+async def image_permise(prompt: str) -> bool:
+    """Contrôle la demande avec un modèle spécialisé. En cas de doute ou de panne, c'est non."""
+    res = await client_ia().post(GROQ_URL, headers={"Authorization": f"Bearer {GROQ_API_KEY}"}, timeout=15, json={
+        "model": "openai/gpt-oss-safeguard-20b", "max_completion_tokens": 600,
+        "messages": [{"role": "system", "content": REGLES_IMAGES}, {"role": "user", "content": prompt}]})
+    res.raise_for_status()
+    return (res.json()["choices"][0]["message"].get("content") or "").strip().upper().startswith("OUI")
+
+
+async def creer_image(prompt: str, client: dict) -> str:
+    """Renvoie l'image en « data URL », ou lève ValueError avec une explication."""
+    prompt = prompt.strip()[:1800]
+    if not prompt:
+        raise ValueError("description vide")
+    if comptes.depasse(f"image:{client['id']}", IMAGES_PAR_JOUR[client["forfait"]], 86400):
+        raise ValueError("limite d'images du jour atteinte pour ce forfait")
+    try:
+        if not await image_permise(prompt):
+            raise ValueError("cette image n'est pas permise")
+        res = await client_ia().post(CLOUDFLARE_URL.format(compte=CLOUDFLARE_ACCOUNT_ID), json={"prompt": prompt, "steps": 6},
+                                     headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"}, timeout=60)
+        res.raise_for_status()
+        data = res.json()
+    except httpx.HTTPStatusError as e:
+        code = e.response.status_code
+        raise ValueError("trop de demandes d'images, réessaie plus tard" if code == 429 else f"service d'images indisponible ({code})")
+    except httpx.HTTPError:
+        raise ValueError("service d'images injoignable")
+    image = (data.get("result") or data).get("image")
+    if not image:
+        raise ValueError("aucune image reçue")
+    return "data:image/jpeg;base64," + image
+
+
+def titre_etape(nom: str, args: dict) -> tuple[str, str, str]:
+    """(icône, texte pendant, texte une fois terminé)"""
+    if nom == "web_search":
+        q = str(args.get("query", ""))[:100]
+        return "recherche", f"Recherche sur le web : {q}", f"Recherche terminée : {q}"
+    if nom == "fetch_url":
+        u = str(args.get("url", ""))
+        u = (urlparse(u).netloc or u)[:80]
+        return "page", f"Lecture de la page : {u}", f"Page lue : {u}"
+    if nom == "create_image":
+        return "image", "Création de l'image", "Image créée"
+    if nom == "verify_code":
+        f = str(args.get("filename") or args.get("language", "code"))[:60]
+        return "commande", f"Exécution d'une commande : vérification de {f}", f"Commande exécutée : vérification de {f}"
+    return "commande", nom, nom
+
+
+async def run_tool(nom: str, args: dict) -> tuple[bool, str, str]:
+    """Renvoie (réussite, texte pour le modèle, court détail affiché à l'utilisateur)."""
+    try:
+        if nom == "web_search":
+            return True, *await tool_web_search(str(args.get("query", "")))
+        if nom == "fetch_url":
+            return True, *await tool_fetch_url(str(args.get("url", "")))
+        if nom == "verify_code":
+            return True, *await tool_verify_code(str(args.get("language", "")), str(args.get("code", "")))
+        return False, f"Outil inconnu : {nom}", "Outil inconnu"
+    except httpx.HTTPStatusError as e:
+        detail = f"le site a répondu {e.response.status_code}"
+    except httpx.HTTPError:
+        detail = "site injoignable"
+    except Exception as e:
+        detail = str(e)[:120] or type(e).__name__
+    return False, f"Échec de l'outil {nom} : {detail}", f"Échec : {detail}"
+
+
+# ==================== VALIDATION DES MESSAGES (images oui, vidéos non) ====================
+def validate_messages(messages: list[dict]) -> None:
+    if not messages:
+        raise HTTPException(status_code=400, detail="Aucun message.")
+    for m in messages:
+        if m.get("role") not in ("user", "assistant", "system"):
+            raise HTTPException(status_code=400, detail="Rôle de message non autorisé.")
+        content = m.get("content")
+        if isinstance(content, str):
+            continue
+        if not isinstance(content, list):
+            raise HTTPException(status_code=400, detail="Message invalide.")
+        image_count = 0
+        for part in content:
+            ptype = part.get("type") if isinstance(part, dict) else None
+            if ptype not in ("text", "image_url"):
+                raise HTTPException(status_code=400, detail=f"Type de contenu non autorisé : {ptype}")
+            if ptype == "image_url":
+                image_count += 1
+                if not str((part.get("image_url") or {}).get("url", "")).startswith("data:image/"):
+                    raise HTTPException(status_code=400, detail="Seules les photos sont acceptées.")
+        if image_count > MAX_IMAGES_PER_MESSAGE:
+            raise HTTPException(status_code=400, detail=f"Maximum {MAX_IMAGES_PER_MESSAGE} images par message.")
+
+
+# ==================== APPEL DES IA (en direct) ====================
+class ErreurModele(Exception):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+def expliquer(code: int, detail: str = "") -> str:
+    """Transforme une erreur en phrase claire."""
+    connues = {
+        401: "clé API absente ou invalide",
+        402: "crédits insuffisants",
+        403: "accès refusé",
+        404: "modèle introuvable ou incompatible avec la demande (photo ou outils)",
+        408: "le modèle met trop de temps à répondre",
+        413: "conversation trop longue pour ce modèle",
+        429: "limite de messages gratuits atteinte, ou modèle surchargé",
+        502: "modèle en panne", 503: "aucun serveur disponible pour ce modèle",
+    }
+    return connues.get(code) or f"erreur {code} {detail[:120]}".strip()
+
+
+def client_ia() -> httpx.AsyncClient:
+    """Une seule connexion gardée ouverte : chaque réponse démarre plus vite."""
+    global _client
+    if _client is None:
+        _client = httpx.AsyncClient(timeout=httpx.Timeout(SILENCE_MAX, connect=10))
+    return _client
+
+
+def outils_disponibles() -> list[dict]:
+    return [*TOOLS_SCHEMA, OUTIL_IMAGE] if IMAGES_ACTIVES else TOOLS_SCHEMA
+
+
+def nb_photos(messages: list[dict]) -> int:
+    return sum(x.get("type") == "image_url" for m in messages if isinstance(m.get("content"), list) for x in m["content"])
+
+
+def demande_groq(messages: list[dict], model: str, outils: bool, reflechir: bool) -> dict:
+    """Prépare la demande pour Groq, qui limite la taille totale (question + réponse) par minute."""
+    propres = []
+    for m in messages:
+        m = {k: v for k, v in m.items() if k != "reasoning"}
+        if m["role"] == "system":  # vérifier le code l'écrirait deux fois : trop long pour cette limite
+            m["content"] = "\n".join(x for x in texte_seul(m["content"]).split("\n") if "verify_code" not in x)
+        propres.append(m)
+    caracteres = taille(propres) + sum(len(json.dumps(m["tool_calls"])) for m in propres if m.get("tool_calls"))
+    reste = GROQ_TOKENS_MINUTE - caracteres // 3 - 1000 * nb_photos(propres) - (300 if outils else 0)
+    if reste < 1500:
+        raise ErreurModele(413, "trop long pour Groq")
+    payload = {"model": model, "messages": propres, "stream": True, "stream_options": {"include_usage": True},
+               "max_completion_tokens": min(reste, 6000)}
+    if "gpt-oss" in model:
+        payload["reasoning_effort"] = "medium" if reflechir else "low"
+    else:
+        payload.update(reasoning_effort="none", reasoning_format="parsed")
+    if outils:
+        payload["tools"] = [t for t in outils_disponibles() if t["function"]["name"] != "verify_code"]
+    return payload
+
+
+async def flux_modele(messages: list[dict], model: str, outils: bool, attente: float = SILENCE_MAX, reflechir: bool = True):
+    """Lit la réponse au fil de l'eau : ("reflexion", texte), ("texte", texte), puis ("fin", infos)."""
+    groq = model.startswith("groq:")
+    cle = GROQ_API_KEY if groq else OPENROUTER_API_KEY
+    if not cle:
+        raise ErreurModele(401, "clé absente")
+    if groq:
+        payload = demande_groq(messages, model.removeprefix("groq:"), outils, reflechir)
+    else:
+        payload = {"model": model, "messages": messages, "stream": True, "usage": {"include": True}}
+        if not reflechir:
+            payload["reasoning"] = {"enabled": False}
+        if outils:
+            payload["tools"] = outils_disponibles()
+    entetes = {"Authorization": f"Bearer {cle}"}
+    appels: dict[int, dict] = {}
+    fin = {"raison": None, "tokens": 0, "modele": model, "reflexion": ""}
+    client = client_ia()
+    res = None
+    limite = time.monotonic() + attente  # repoussée à chaque mot reçu
+    try:
+        requete = client.build_request("POST", GROQ_URL if groq else OPENROUTER_URL, headers=entetes, json=payload)
+        res = await asyncio.wait_for(client.send(requete, stream=True), attente)
+        if res.status_code != 200:
+            corps = (await asyncio.wait_for(res.aread(), 10)).decode(errors="replace")
+            raise ErreurModele(res.status_code, corps[:600])
+        lignes = res.aiter_lines()
+        while True:
+            try:
+                ligne = await asyncio.wait_for(anext(lignes), max(0.1, limite - time.monotonic()))
+            except StopAsyncIteration:
+                break
+            if not ligne.startswith("data:"):
+                continue
+            brut = ligne[5:].strip()
+            if brut == "[DONE]":
+                break
+            try:
+                data = json.loads(brut)
+            except json.JSONDecodeError:
+                continue
+            if data.get("error"):
+                err = data["error"]
+                codes = [c for c in (err.get("code"), err.get("status_code")) if isinstance(c, int)]
+                raise ErreurModele(codes[0] if codes else 502, str(err.get("message", "")))
+            fin["modele"] = data.get("model") or fin["modele"]
+            if data.get("usage"):
+                fin["tokens"] = data["usage"].get("total_tokens") or 0
+            for choix in data.get("choices") or []:
+                delta = choix.get("delta") or {}
+                if any(delta.get(k) for k in ("content", "reasoning", "reasoning_content", "tool_calls")):
+                    limite = time.monotonic() + SILENCE_MAX
+                fin["raison"] = choix.get("finish_reason") or fin["raison"]
+                pensee = delta.get("reasoning") or delta.get("reasoning_content")
+                if pensee:
+                    fin["reflexion"] += pensee
+                    yield "reflexion", pensee
+                if delta.get("content"):
+                    yield "texte", delta["content"]
+                for a in delta.get("tool_calls") or []:
+                    nouveau = a.get("index", 0) not in appels
+                    c = appels.setdefault(a.get("index", 0), {"id": "", "nom": "", "args": ""})
+                    c["id"] = a.get("id") or c["id"]
+                    f = a.get("function") or {}
+                    c["nom"] = c["nom"] or f.get("name") or ""
+                    c["args"] += f.get("arguments") or ""
+                    if nouveau:
+                        yield "outil", c["nom"]
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        raise ErreurModele(408, "délai dépassé")
+    except httpx.HTTPError as e:
+        raise ErreurModele(502, type(e).__name__)
+    finally:
+        if res is not None:
+            await res.aclose()
+    if fin["raison"] is None and not appels:
+        raise ErreurModele(502, "flux coupé avant la fin")
+    if fin["raison"] == "error":
+        raise ErreurModele(502, "erreur du fournisseur")
+    fin["appels"] = [
+        {"id": c["id"] or f"appel_{i}", "type": "function",
+         "function": {"name": c["nom"], "arguments": c["args"] or "{}"}}
+        for i, c in sorted(appels.items())
+    ]
+    yield "fin", fin
+
+
+# ==================== COMPRESSION DE LA CONVERSATION ====================
+MARQUE_RESUME = "[RÉSUMÉ DE LA CONVERSATION PRÉCÉDENTE]"
+
+
+def texte_seul(contenu: Any) -> str:
+    """Texte d'un message ; les photos deviennent « [photo] »."""
+    if isinstance(contenu, list):
+        return " ".join(x.get("text", "") if x.get("type") == "text" else "[photo]" for x in contenu)
+    return contenu or ""
+
+
+def taille(messages: list[dict]) -> int:
+    return sum(len(texte_seul(m.get("content"))) for m in messages)
+
+
+def point_de_coupe(messages: list[dict]) -> int:
+    """Indice à partir duquel on garde les messages mot pour mot (toujours au début d'une question)."""
+    dernier = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=0)
+    coupe = dernier
+    for i in range(dernier - 1, 0, -1):
+        if taille(messages[i:]) > COMPRESSION_GARDE:
+            break
+        if messages[i]["role"] == "user":
+            coupe = i
+    return coupe
+
+
+async def resumer(messages: list[dict]) -> str:
+    dialogue = "\n\n".join(f"### {m['role']}\n{texte_seul(m.get('content'))}" for m in messages)
+    demande = [{"role": "system", "content": PROMPT_RESUME}, {"role": "user", "content": dialogue[-600_000:]}]
+    for model in ordre_modeles("rapide"):
+        try:
+            morceaux = [t async for genre, t in flux_modele(demande, model, False, 30) if genre == "texte"]
+            if "".join(morceaux).strip():
+                return "".join(morceaux).strip()
+        except ErreurModele as e:
+            log.warning("Résumé échoué avec %s : %s %s", model, e.code, e.message)
+    raise RuntimeError("aucun modèle disponible pour le résumé")
+
+
+# ==================== AGENT ====================
+def sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def sans_outils(messages: list[dict]) -> list[dict]:
+    """Réécrit les échanges d'outils en texte simple, pour un modèle appelé sans outils."""
+    propres = []
+    for m in messages:
+        if m["role"] == "tool":
+            propres.append({"role": "user", "content": f"[Résultat d'un outil déjà exécuté]\n{m['content']}"})
+        elif not m.get("tool_calls"):
+            propres.append(m)
+    return propres
+
+
+CODE = re.compile(
+    r"```|\b(code|coder|codes?|script|javascript|js|python|html|css|php|java|sql|api|bot|github|render|deplo\w*|déplo\w*|"
+    r"bug|erreur|error|fonction|function|site|appli\w*|programme|node|json|serveur|server|terminal|commande|corrige\w*)\b", re.I)
+
+
+def parle_de_code(messages: list[dict]) -> bool:
+    """Dark.5 : regarde les deux dernières questions pour choisir entre discussion et code."""
+    questions = [texte_seul(m.get("content")) for m in messages if m["role"] == "user"]
+    return any(CODE.search(q) for q in questions[-2:])
+
+
+def ordre_modeles(mode: str, photos: int = 0) -> list[str]:
+    """Le plus adapté d'abord ; ceux qui viennent de tomber en panne passent à la fin."""
+    if photos:
+        liste = [*([GROQ_PHOTO] if photos <= GROQ_MAX_PHOTOS else []), *MODELES_PHOTO]
+    elif mode == "premium":  # le modèle spécialisé d'abord, avec toute sa réflexion
+        liste = [MODEL_PRIMARY, GROQ_TEXTE[0], MODEL_FALLBACK, MODEL_RAPIDE]
+    elif mode in ("expert", "code"):  # Groq commence ; si le projet est trop long, Particle continue
+        liste = [GROQ_TEXTE[0], MODEL_PRIMARY, MODEL_FALLBACK, GROQ_TEXTE[1], MODEL_RAPIDE]
+    else:
+        liste = [*GROQ_TEXTE, MODEL_RAPIDE, "nvidia/nemotron-3.5-lightning:free"]
+    liste = [m for m in dict.fromkeys((*liste, MODEL_DERNIER_RECOURS)) if GROQ_API_KEY or not m.startswith("groq:")]
+    maintenant = time.monotonic()
+    return sorted(liste, key=lambda m: en_panne.get(m, 0) > maintenant)
+
+
+def garder_photos_recentes(messages: list[dict]) -> list[dict]:
+    """Seules les photos des deux dernières questions sont renvoyées à l'IA."""
+    questions = [i for i, m in enumerate(messages) if m["role"] == "user"][-2:]
+    return [m if i in questions else {**m, "content": texte_seul(m.get("content"))} for i, m in enumerate(messages)]
+
+
+async def run_agent(messages: list[dict], choix: str, client: dict, perso: str = ""):
+    """Générateur d'événements SSE :
+    etape (début/fin d'une action réelle), reflexion, texte, effacer, compressed, final, error."""
+    debut = time.monotonic()
+    compteur = 0
+    photos = nb_photos(garder_photos_recentes(messages))
+    yield sse("activite", {"texte": "Analyse de la photo" if photos else "Réflexion sur ton message"})
+
+    if taille(messages) > COMPRESSION_SEUIL:
+        coupe = point_de_coupe(messages)
+        if coupe > 0:
+            compteur += 1
+            yield sse("etape", {"id": compteur, "etat": "en_cours", "icone": "compression",
+                                "texte": "Compression de la conversation pour continuer à discuter"})
+            try:
+                resume = f"{MARQUE_RESUME}\n{await resumer(messages[:coupe])}"
+                gardes = messages[coupe:]
+                messages = [{"role": "system", "content": resume}, *gardes]
+                yield sse("compressed", {"resume": resume, "gardes": len(gardes)})
+                yield sse("etape", {"id": compteur, "etat": "ok", "icone": "compression", "texte": "Conversation compressée"})
+            except Exception as e:
+                log.warning("Compression échouée : %s", e)
+                yield sse("etape", {"id": compteur, "etat": "echec", "icone": "compression",
+                                    "texte": "Compression impossible, je continue sans"})
+
+    date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    messages = garder_photos_recentes(messages)
+    working = [{"role": "system", "content": f"{SYSTEM_PROMPT}{PROMPT_IMAGE if IMAGES_ACTIVES else ''}\n\nDate du jour : {date}.{perso}"}, *messages]
+
+    # Dark.4 : toujours rapide. Dark.5 : passe tout seul en mode code. Pro : code. Premium : réflexion complète
+    mode = {"dark4": "rapide", "pro": "expert", "premium": "premium"}.get(choix) or ("code" if parle_de_code(messages) else "rapide")
+    max_tours = MAX_TOURS_PRO if mode == "premium" else MAX_TOURS_OUTILS
+    code = mode != "rapide" and not photos
+    modeles = ordre_modeles(mode, photos)
+    image_faite = False
+    attente = ATTENTE_PHOTO if photos else ATTENTE_CODE if code else ATTENTE_RAPIDE
+    echecs: list[tuple[str, int, str]] = []
+    tokens = 0
+    tours = 0
+    acquis = ""        # début de réponse déjà terminé, qu'un autre modèle peut continuer
+    continuations = 0
+    epuises = set()    # services dont la clé ou la limite du jour ne permet plus rien
+
+    for rang, model in enumerate(modeles):
+        service = "groq" if model.startswith("groq:") else "openrouter"
+        if service in epuises:
+            continue
+        outils = True
+        reflechir = code
+        # Le dernier de la liste a plus de temps : il n'y a plus personne derrière
+        delai = attente if rang + 1 < len(modeles) else SILENCE_MAX
+        while True:
+            reponse = acquis      # texte déjà montré à l'utilisateur
+            try:
+                while True:
+                    avec_outils = outils and tours < max_tours and not reponse
+                    envoi = working if avec_outils else sans_outils(working)
+                    if reponse:
+                        envoi = [*envoi, {"role": "assistant", "content": reponse}, {"role": "user", "content": PROMPT_CONTINUER}]
+                    # Si on reprend au milieu d'un bloc de code, on retire un éventuel ``` rouvert par erreur
+                    en_attente = "" if reponse.count("```") % 2 else None
+                    fin = None
+                    async for genre, valeur in flux_modele(envoi, model, avec_outils, delai, reflechir):
+                        if genre == "reflexion":
+                            yield sse("reflexion", {"texte": valeur})
+                        elif genre == "outil":
+                            if valeur == "verify_code":
+                                yield sse("activite", {"texte": "Écriture du code à vérifier"})
+                        elif genre == "texte":
+                            if en_attente is not None:
+                                en_attente += valeur
+                                if "\n" not in en_attente:
+                                    continue
+                                valeur, en_attente = re.sub(r"^```[^\n]*\n", "", en_attente), None
+                            reponse += valeur
+                            yield sse("texte", {"texte": valeur})
+                        else:
+                            fin = valeur
+                    if en_attente:
+                        reponse += en_attente
+                        yield sse("texte", {"texte": en_attente})
+                    tokens += fin["tokens"]
+
+                    if fin["appels"] and avec_outils:
+                        tours += 1
+                        if reponse:
+                            yield sse("effacer", {})
+                        message = {"role": "assistant", "content": reponse or None, "tool_calls": fin["appels"]}
+                        if fin["reflexion"]:
+                            message["reasoning"] = fin["reflexion"]
+                        reponse = ""
+                        nouveaux = [message]
+                        for appel in fin["appels"]:
+                            nom = appel["function"]["name"]
+                            try:
+                                args = json.loads(appel["function"]["arguments"])
+                                if not isinstance(args, dict):
+                                    raise ValueError
+                            except ValueError:
+                                args = {}
+                                appel["function"]["arguments"] = "{}"
+                            icone, pendant, termine = titre_etape(nom, args)
+                            compteur += 1
+                            yield sse("etape", {"id": compteur, "etat": "en_cours", "icone": icone, "texte": pendant})
+                            if nom == "create_image":
+                                try:
+                                    yield sse("image", {"src": await creer_image(str(args.get("prompt", "")), client)})
+                                    image_faite = True
+                                    reussi, resultat, detail = True, "Image créée et déjà affichée au client.", ""
+                                except ValueError as e:
+                                    reussi, resultat, detail = False, f"Image non créée : {e}. Explique-le au client.", str(e)
+                            else:
+                                reussi, resultat, detail = await run_tool(nom, args)
+                            yield sse("etape", {"id": compteur, "etat": "ok" if reussi else "echec", "icone": icone,
+                                                "texte": termine if reussi else pendant, "detail": detail})
+                            nouveaux.append({"role": "tool", "tool_call_id": appel["id"], "content": resultat})
+                        working.extend(nouveaux)
+                        yield sse("activite", {"texte": "Analyse des résultats"})
+                        continue
+
+                    if fin["raison"] == "length" and reponse and continuations < MAX_CONTINUATIONS:
+                        continuations += 1
+                        acquis = reponse
+                        continue
+                    if not reponse.strip():
+                        if not image_faite:
+                            raise ErreurModele(502, "réponse vide")
+                        reponse = "Voilà ton image."
+                        yield sse("texte", {"texte": reponse})
+                    en_panne.pop(model, None)
+                    yield sse("final", {"text": reponse, "model": fin["modele"], "tokens": tokens or None,
+                                        "seconds": round(time.monotonic() - debut, 1)})
+                    return
+            except ErreurModele as e:
+                log.warning("Échec avec %s (outils=%s) : %s %s", model, outils, e.code, e.message)
+                if reponse != acquis:
+                    yield sse("effacer", {})
+                    if acquis:
+                        yield sse("texte", {"texte": acquis})
+                if not reflechir and e.code == 400 and service == "openrouter":
+                    reflechir = True  # certains modèles refusent qu'on coupe leur réflexion
+                    continue
+                if outils and e.code in (400, 404, 422):
+                    outils = False  # ce modèle n'accepte peut-être pas les outils : on réessaie sans
+                    continue
+                echecs.append((model, e.code, e.message))
+                break
+        code_erreur, detail = echecs[-1][1:]
+        limite_jour = code_erreur == 429 and re.search(r"per[- ]day", detail)
+        if code_erreur == 401 or (limite_jour and service == "openrouter"):
+            epuises.add(service)
+        elif code_erreur == 429:  # chez Groq, la limite revient chaque minute
+            en_panne[model] = time.monotonic() + (3600 if limite_jour else 60)
+        elif code_erreur not in (400, 404, 413):  # ces erreurs viennent de la demande, pas du modèle
+            en_panne[model] = time.monotonic() + PAUSE_PANNE
+        if rang + 1 < len(modeles):
+            yield sse("activite", {"texte": "Je passe à une autre IA"})
+
+    if acquis:  # personne n'a pu continuer : on garde au moins ce qui est écrit
+        texte = acquis + ("\n```" if acquis.count("```") % 2 else "") + "\n\n*Réponse coupée : écris « continue » pour la suite.*"
+        yield sse("final", {"text": texte, "model": "", "tokens": tokens or None, "seconds": round(time.monotonic() - debut, 1)})
+        return
+    lignes = [f"- {m.removeprefix('groq:')} : {expliquer(c, d)}" for m, c, d in echecs]
+    if "openrouter" in epuises and any("day" in d for _, _, d in echecs):
+        lignes.append("\nLa limite gratuite d'OpenRouter pour aujourd'hui est atteinte. Elle revient à minuit UTC.")
+    yield sse("error", {"text": "Aucune IA n'a pu répondre.\n" + "\n".join(lignes)})
+
+
+async def avec_battements(source, intervalle: float = 10):
+    """Envoie un signe de vie régulier pour que la connexion ne soit pas coupée pendant les attentes."""
+    suivant = asyncio.ensure_future(anext(source))
+    try:
+        while True:
+            faits, _ = await asyncio.wait({suivant}, timeout=intervalle)
+            if not faits:
+                yield ": attente\n\n"
+                continue
+            try:
+                yield suivant.result()
+            except StopAsyncIteration:
+                return
+            except Exception:
+                log.exception("Erreur inattendue de l'agent")
+                yield sse("error", {"text": "Erreur inattendue du serveur."})
+                return
+            suivant = asyncio.ensure_future(anext(source))
+    finally:
+        suivant.cancel()
+
+
+# ==================== SITE ====================
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.exception_handler(comptes.Refus)
+async def montrer_refus(request: Request, e: comptes.Refus):
+    return JSONResponse({"detail": e.message}, status_code=e.code)
+
+
+@app.api_route("/", methods=["GET", "HEAD"])  # la surveillance du site utilise HEAD
+async def index():
+    return FileResponse("webapp/index.html")
+
+
+@app.api_route("/health", methods=["GET", "HEAD"])
+async def health():
+    return {"status": "ok"}
+
+
+@app.get("/api/config")
+async def config():
+    """Ce que le site affiche avant la connexion."""
+    return {"whatsapp": comptes.WHATSAPP, "telegram": comptes.SUPPORT_TELEGRAM, "prix": comptes.PRIX, "paiement": comptes.PAIEMENT,
+            "essais": comptes.ESSAIS, "images": IMAGES_ACTIVES, "audio": bool(GROQ_API_KEY)}
+
+
+def ip_de(request: Request) -> str:
+    return request.client.host if request.client else "?"
+
+
+def poser_cookie(response: Response, client: dict) -> None:
+    response.set_cookie(comptes.COOKIE, comptes.creer_cookie(client), max_age=180 * 86400, httponly=True, secure=True, samesite="lax")
+
+
+async def client_connecte(request: Request) -> dict:
+    client = await comptes.client_du_cookie(request.cookies.get(comptes.COOKIE))
+    if not client:
+        raise comptes.Refus(401, "Connecte-toi pour continuer.")
+    if client["suspendu"]:
+        raise comptes.Refus(403, "Ton compte est suspendu. Contacte l'administrateur.")
+    return client
+
+
+async def administrateur(request: Request) -> dict:
+    client = await client_connecte(request)
+    if client["forfait"] != "admin":
+        raise comptes.Refus(403, "Réservé à l'administrateur.")
+    return client
+
+
+class Inscription(BaseModel):
+    nom: str = ""
+    numero: str
+    code: str
+
+
+@app.post("/api/inscription")
+async def inscription(req: Inscription, request: Request, response: Response):
+    if comptes.depasse("inscription:" + ip_de(request), 20, 86400):  # les réseaux mobiles partagent une adresse
+        raise comptes.Refus(429, "Trop de comptes créés depuis cette connexion aujourd'hui.")
+    client = await comptes.inscrire(req.nom, req.numero, req.code)
+    poser_cookie(response, client)
+    return comptes.resume(client)
+
+
+@app.post("/api/connexion")
+async def connexion(req: Inscription, request: Request, response: Response):
+    if comptes.depasse("connexion:" + ip_de(request), 40, 3600):
+        raise comptes.Refus(429, "Trop d'essais. Attends une heure.")
+    client = await comptes.connecter(req.numero, req.code)
+    poser_cookie(response, client)
+    return comptes.resume(client)
+
+
+@app.post("/api/deconnexion")
+async def deconnexion(response: Response):
+    response.delete_cookie(comptes.COOKIE)
+    return {"ok": True}
+
+
+@app.get("/api/moi")
+async def moi(request: Request):
+    return comptes.resume(await client_connecte(request))
+
+
+@app.post("/api/supprimer-compte")
+async def supprimer_compte(request: Request, response: Response):
+    client = await client_connecte(request)
+    await comptes.sql("DELETE FROM dk_clients WHERE id = %s", client["id"])
+    response.delete_cookie(comptes.COOKIE)
+    return {"ok": True}
+
+
+class Admin(BaseModel):
+    code: str = ""
+    recherche: str = ""
+    id: int = 0
+    action: str = ""
+    valeur: str = ""
+
+
+@app.post("/api/admin/activer")
+async def admin_activer(req: Admin, request: Request):
+    client = await client_connecte(request)
+    if comptes.depasse("admin:" + ip_de(request), 10, 3600) or comptes.depasse("admin:tous", 100, 3600):
+        raise comptes.Refus(429, "Trop d'essais. Attends une heure.")
+    return comptes.resume(await comptes.devenir_admin(client, req.code))
+
+
+@app.post("/api/admin/clients")
+async def admin_clients(req: Admin, request: Request):
+    await administrateur(request)
+    return await comptes.liste_clients(req.recherche)
+
+
+@app.post("/api/admin/modifier")
+async def admin_modifier(req: Admin, request: Request):
+    await administrateur(request)
+    return await comptes.modifier_client(req.id, req.action, req.valeur)
+
+
+@app.post("/api/dictee")
+async def dictee(request: Request, langue: str = "fr"):
+    """Transforme un enregistrement audio en texte."""
+    client = await client_connecte(request)
+    if not GROQ_API_KEY:
+        raise comptes.Refus(503, "GROQ_API_KEY manque dans Render > Environment.")
+    if comptes.depasse(f"audio:{client['id']}", 40, 86400):
+        raise comptes.Refus(429, "Limite d'enregistrements du jour atteinte.")
+    audio = b""
+    async for bout in request.stream():
+        audio += bout
+        if len(audio) > MAX_AUDIO:
+            raise comptes.Refus(413, "Enregistrement trop long.")
+    if len(audio) < 1000:
+        raise comptes.Refus(400, "Je n'ai rien entendu.")
+    genre = request.headers.get("content-type", "audio/webm").split(";")[0]
+    extension = {"audio/mp4": "m4a", "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/wav": "wav"}.get(genre, "webm")
+    try:
+        res = await client_ia().post(GROQ_AUDIO_URL, headers={"Authorization": f"Bearer {GROQ_API_KEY}"}, timeout=60,
+                                     data={"model": "whisper-large-v3-turbo", "language": langue if langue in ("fr", "en", "es") else "fr"},
+                                     files={"file": (f"voix.{extension}", audio, genre)})
+    except httpx.HTTPError:
+        raise comptes.Refus(502, "Le service de dictée ne répond pas.")
+    if res.status_code != 200:
+        log.warning("Dictée refusée : %s %s", res.status_code, res.text[:200])
+        raise comptes.Refus(502, "Limite de dictée atteinte, réessaie plus tard." if res.status_code == 429 else "La dictée a échoué.")
+    return {"texte": res.json().get("text", "").strip()}
+
+
+class ChatRequest(BaseModel):
+    messages: list[dict]
+    model: str = "dark5"
+    consignes: str = ""
+
+
+async def rendre_si_echec(source, client: dict):
+    """Une réponse qui échoue ne coûte pas de message gratuit."""
+    async for evenement in source:
+        if evenement.startswith("event: error"):
+            await comptes.rendre_essai(client)
+        yield evenement
+
+
+@app.post("/api/chat/stream")
+async def chat_stream(req: ChatRequest, request: Request):
+    client = await client_connecte(request)
+    validate_messages(req.messages)
+    forfait = comptes.FORFAITS[client["forfait"]]
+    if req.model not in forfait["versions"]:
+        raise comptes.Refus(402, "Cette version n'est pas dans ton forfait.")
+    if comptes.depasse(f"chat:{client['id']}", forfait["minute"], 60):
+        raise comptes.Refus(429, "Doucement. Attends une minute avant le prochain message.")
+    gratuit = client["forfait"] == "gratuit"
+    if gratuit and not await comptes.prendre_essai(client):
+        raise comptes.Refus(402, f"Tes {comptes.ESSAIS} messages gratuits sont terminés.")
+    perso = f"\nL'utilisateur s'appelle : {client['nom']}."
+    if req.consignes.strip():
+        perso += f"\nPréférences de l'utilisateur pour tes réponses : {req.consignes.strip()[:600]}"
+    source = run_agent(req.messages, req.model, client, perso)
+    return StreamingResponse(
+        avec_battements(rendre_si_echec(source, client) if gratuit else source),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
