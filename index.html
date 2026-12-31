@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>DARK KEVIN ★ — Accès privé</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <div class="login-screen">
+    <div class="login-card">
+      <div class="dk-logo dk-logo--lg" style="justify-content:center; display:flex; margin-bottom:6px;">
+        <span class="d-letter">D</span><span class="rest">ARK KEVIN</span><span class="star">★</span>
+      </div>
+      <p class="login-tagline">
+        Plateforme conversationnelle privée.<br>
+        Accès réservé aux détenteurs d'un code valide.
+      </p>
+
+      <form id="login-form">
+        <input type="text" id="code-input" class="login-input"
+               placeholder="DK-XXXX-XXXX-XXXX" autocomplete="off" autofocus>
+        <button type="submit" class="login-button" id="login-btn">ACCÉDER À DARK KEVIN</button>
+      </form>
+      <div class="login-error" id="login-error"></div>
+    </div>
+  </div>
+
+  <script>
+    const form = document.getElementById("login-form");
+    const input = document.getElementById("code-input");
+    const btn = document.getElementById("login-btn");
+    const errorBox = document.getElementById("login-error");
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const code = input.value.trim();
+      if (!code) return;
+      btn.disabled = true;
+      errorBox.textContent = "";
+      try {
+        const res = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code }),
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          window.location.href = "/chat";
+        } else {
+          errorBox.textContent = data.message || "Code invalide.";
+          btn.disabled = false;
+        }
+      } catch (err) {
+        errorBox.textContent = "Erreur de connexion au serveur.";
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
