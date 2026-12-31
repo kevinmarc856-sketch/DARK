@@ -1,0 +1,243 @@
+"""
+DARK KEVIN — comptes clients dans PostgreSQL : nom, numéro WhatsApp, code personnel, forfait.
+
+Les tables commencent par « dk_ » et ne touchent pas à celles de l'ancienne version.
+Les conversations ne sont PAS enregistrées ici : elles restent dans le navigateur du client.
+"""
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import threading
+import time
+from collections import OrderedDict
+
+import psycopg
+from psycopg.rows import dict_row
+
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip().strip("\"'")
+ADMIN_CODE = os.environ.get("ADMIN_CODE", "").strip()
+WHATSAPP = re.sub(r"\D", "", os.environ.get("WHATSAPP_ADMIN", ""))
+ESSAIS = int(os.environ.get("ESSAIS", "10") or 10)
+PRIX = {"pro": os.environ.get("PRIX_PRO", "").strip(), "premium": os.environ.get("PRIX_PREMIUM", "").strip()}
+PAIEMENT = os.environ.get("PAIEMENT", "").strip()
+SUPPORT_TELEGRAM = os.environ.get("SUPPORT_TELEGRAM", "").strip().lstrip("@")
+
+# Forfait -> versions autorisées et messages par minute
+FORFAITS = {
+    "gratuit": {"versions": ("dark4", "dark5"), "minute": 8},
+    "pro": {"versions": ("dark4", "dark5", "pro"), "minute": 15},
+    "premium": {"versions": ("dark4", "dark5", "pro", "premium"), "minute": 30},
+    "admin": {"versions": ("dark4", "dark5", "pro", "premium"), "minute": 60},
+}
+COOKIE = "dk"
+ECHECS_MAX = 5
+BLOCAGE = "15 minutes"
+
+
+class Refus(Exception):
+    """Erreur à montrer au client."""
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+# ---------- base de données ----------
+TABLES = """
+CREATE TABLE IF NOT EXISTS dk_config (cle TEXT PRIMARY KEY, valeur TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS dk_clients (
+    id BIGSERIAL PRIMARY KEY,
+    nom TEXT NOT NULL,
+    numero TEXT NOT NULL UNIQUE,
+    code TEXT NOT NULL,
+    forfait TEXT NOT NULL DEFAULT 'gratuit',
+    utilises INTEGER NOT NULL DEFAULT 0,
+    confirme BOOLEAN NOT NULL DEFAULT FALSE,
+    suspendu BOOLEAN NOT NULL DEFAULT FALSE,
+    version INTEGER NOT NULL DEFAULT 1,
+    echecs INTEGER NOT NULL DEFAULT 0,
+    bloque_jusqua TIMESTAMPTZ,
+    cree TIMESTAMPTZ NOT NULL DEFAULT now(),
+    vu TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+_verrou = threading.Lock()
+_connexion = None
+_cle: bytes | None = None
+
+
+def _executer(sql: str, valeurs: tuple = ()) -> list[dict]:
+    global _connexion, _cle
+    if not DATABASE_URL:
+        raise Refus(503, "DATABASE_URL manque dans Render > Environment.")
+    with _verrou:
+        for essai in (1, 2):
+            try:
+                if _connexion is None or _connexion.closed:
+                    _connexion = psycopg.connect(DATABASE_URL, autocommit=True, connect_timeout=10, row_factory=dict_row)
+                    for table in filter(str.strip, TABLES.split(";")):
+                        _connexion.execute(table)
+                    _connexion.execute("INSERT INTO dk_config VALUES ('cle', %s) ON CONFLICT DO NOTHING", (secrets.token_hex(32),))
+                    _cle = _connexion.execute("SELECT valeur FROM dk_config WHERE cle = 'cle'").fetchall()[0]["valeur"].encode()
+                curseur = _connexion.execute(sql, valeurs)
+                return curseur.fetchall() if curseur.description else []
+            except (psycopg.OperationalError, psycopg.InterfaceError):
+                _connexion = None  # connexion coupée après une période calme : on se reconnecte une fois
+                if essai == 2:
+                    raise Refus(503, "La base de données ne répond pas. Vérifie DATABASE_URL et que la base n'a pas expiré.")
+    return []
+
+
+async def sql(requete: str, *valeurs) -> list[dict]:
+    return await asyncio.to_thread(_executer, requete, valeurs)
+
+
+# ---------- protection contre les abus ----------
+_compteurs: "OrderedDict[str, tuple[float, int]]" = OrderedDict()
+
+
+def depasse(cle: str, maximum: int, duree: float) -> bool:
+    maintenant = time.monotonic()
+    fin, n = _compteurs.get(cle, (0.0, 0))
+    if maintenant > fin:
+        fin, n = maintenant + duree, 0
+    _compteurs[cle] = (fin, n + 1)
+    _compteurs.move_to_end(cle)
+    while len(_compteurs) > 5000:
+        _compteurs.popitem(last=False)
+    return n + 1 > maximum
+
+
+# ---------- inscription et connexion ----------
+def nettoyer_numero(texte: str) -> str:
+    chiffres = re.sub(r"\D", "", texte or "").removeprefix("00")
+    if len(chiffres) == 8:  # numéro haïtien écrit sans l'indicatif
+        chiffres = "509" + chiffres
+    if not 10 <= len(chiffres) <= 15:
+        raise Refus(400, "Numéro incorrect. Écris-le avec l'indicatif du pays, ex. +509 00 00 00 00.")
+    return chiffres
+
+
+def verifier_format_code(code: str) -> str:
+    code = (code or "").strip()
+    if not re.fullmatch(r"\d{6}", code):
+        raise Refus(400, "Ton code personnel doit avoir 6 chiffres.")
+    if len(set(code)) == 1 or code in "01234567890" or code in "9876543210":
+        raise Refus(400, "Ce code est trop facile à deviner. Choisis-en un autre.")
+    return code
+
+
+def _hacher(code: str, sel: str | None = None) -> str:
+    sel = sel or secrets.token_hex(16)
+    return sel + ":" + hashlib.scrypt(code.encode(), salt=bytes.fromhex(sel), n=2**14, r=8, p=1).hex()
+
+
+async def inscrire(nom: str, numero: str, code: str) -> dict:
+    nom = " ".join((nom or "").split())[:40]
+    if len(nom) < 2:
+        raise Refus(400, "Écris ton nom.")
+    numero, code = nettoyer_numero(numero), verifier_format_code(code)
+    empreinte = await asyncio.to_thread(_hacher, code)
+    lignes = await sql("INSERT INTO dk_clients (nom, numero, code) VALUES (%s, %s, %s) ON CONFLICT (numero) DO NOTHING RETURNING *",
+                       nom, numero, empreinte)
+    if not lignes:
+        raise Refus(409, "Ce numéro a déjà un compte. Choisis « Se connecter ».")
+    return lignes[0]
+
+
+async def connecter(numero: str, code: str) -> dict:
+    lignes = await sql("SELECT *, (bloque_jusqua IS NOT NULL AND bloque_jusqua > now()) AS bloque FROM dk_clients WHERE numero = %s",
+                       nettoyer_numero(numero))
+    if lignes and lignes[0]["bloque"]:
+        raise Refus(429, "Trop de codes faux. Réessaie dans 15 minutes.")
+    client = lignes[0] if lignes else None
+    attendu = client["code"] if client else _hacher("000000", "00" * 16)
+    recu = await asyncio.to_thread(_hacher, (code or "").strip(), attendu.split(":")[0])
+    if not client or not hmac.compare_digest(recu, attendu):
+        if client:
+            await sql(f"""UPDATE dk_clients SET echecs = (echecs + 1) %% {ECHECS_MAX},
+                          bloque_jusqua = CASE WHEN echecs + 1 >= {ECHECS_MAX} THEN now() + interval '{BLOCAGE}' ELSE NULL END
+                          WHERE id = %s""", client["id"])
+        raise Refus(401, "Numéro ou code incorrect.")
+    await sql("UPDATE dk_clients SET echecs = 0, bloque_jusqua = NULL WHERE id = %s", client["id"])
+    return client
+
+
+def _signer(texte: str) -> str:
+    return hmac.new(_cle, texte.encode(), hashlib.sha256).hexdigest()
+
+
+def creer_cookie(client: dict) -> str:
+    corps = base64.urlsafe_b64encode(json.dumps([client["id"], client["version"]]).encode()).decode().rstrip("=")
+    return f"{corps}.{_signer(corps)}"
+
+
+async def client_du_cookie(valeur: str | None) -> dict | None:
+    corps, _, signature = (valeur or "").partition(".")
+    if not corps or not signature.isascii():
+        return None
+    if _cle is None:
+        await sql("SELECT 1")
+    if not hmac.compare_digest(signature, _signer(corps)):
+        return None
+    ident, version = json.loads(base64.urlsafe_b64decode(corps + "=" * (-len(corps) % 4)))
+    lignes = await sql("UPDATE dk_clients SET vu = now() WHERE id = %s AND version = %s RETURNING *", ident, version)
+    return lignes[0] if lignes else None
+
+
+def resume(client: dict) -> dict:
+    return {"nom": client["nom"], "numero": "+" + client["numero"], "forfait": client["forfait"], "confirme": client["confirme"],
+            "essais": ESSAIS, "restants": max(0, ESSAIS - client["utilises"]), "versions": FORFAITS[client["forfait"]]["versions"]}
+
+
+# ---------- essais ----------
+async def prendre_essai(client: dict) -> bool:
+    """Compte un message gratuit. Faux s'il n'en reste plus."""
+    return bool(await sql("UPDATE dk_clients SET utilises = utilises + 1 WHERE id = %s AND utilises < %s RETURNING id",
+                          client["id"], ESSAIS))
+
+
+async def rendre_essai(client: dict) -> None:
+    await sql("UPDATE dk_clients SET utilises = GREATEST(0, utilises - 1) WHERE id = %s", client["id"])
+
+
+# ---------- administrateur ----------
+async def devenir_admin(client: dict, code: str) -> dict:
+    if len(ADMIN_CODE) < 12:
+        raise Refus(503, "ADMIN_CODE manque dans Render, ou il a moins de 12 caractères.")
+    if not hmac.compare_digest((code or "").strip().encode(), ADMIN_CODE.encode()):
+        raise Refus(400, "Ce code n'est pas valable.")
+    return (await sql("UPDATE dk_clients SET forfait = 'admin', confirme = TRUE WHERE id = %s RETURNING *", client["id"]))[0]
+
+
+async def liste_clients(recherche: str) -> dict:
+    motif = "%" + re.sub(r"[%_\\]", "", recherche or "") + "%"
+    lignes = await sql("""SELECT id, nom, numero, forfait, utilises, confirme, suspendu, to_char(cree, 'DD/MM/YYYY') AS cree
+                          FROM dk_clients WHERE nom ILIKE %s OR numero LIKE %s ORDER BY id DESC LIMIT 100""", motif, motif)
+    total = await sql("SELECT count(*) AS n, count(*) FILTER (WHERE forfait IN ('pro', 'premium')) AS payants FROM dk_clients")
+    return {"clients": lignes, "total": total[0]["n"], "payants": total[0]["payants"]}
+
+
+async def modifier_client(ident: int, action: str, valeur: str) -> dict:
+    if action == "forfait" and valeur in ("gratuit", "pro", "premium"):
+        lignes = await sql("UPDATE dk_clients SET forfait = %s, confirme = TRUE WHERE id = %s AND forfait <> 'admin' RETURNING id", valeur, ident)
+    elif action == "confirme":
+        lignes = await sql("UPDATE dk_clients SET confirme = TRUE WHERE id = %s RETURNING id", ident)
+    elif action == "suspendu":
+        lignes = await sql("UPDATE dk_clients SET suspendu = NOT suspendu WHERE id = %s AND forfait <> 'admin' RETURNING id", ident)
+    elif action == "code":  # code oublié : l'ancien est annulé et le client est déconnecté partout
+        nouveau = f"{secrets.randbelow(10**6):06d}"
+        lignes = await sql("""UPDATE dk_clients SET code = %s, version = version + 1, echecs = 0, bloque_jusqua = NULL
+                              WHERE id = %s AND forfait <> 'admin' RETURNING id""", await asyncio.to_thread(_hacher, nouveau), ident)
+        if lignes:
+            return {"ok": True, "code": nouveau}
+    else:
+        raise Refus(400, "Action inconnue.")
+    if not lignes:
+        raise Refus(404, "Client introuvable, ou c'est un administrateur.")
+    return {"ok": True}
